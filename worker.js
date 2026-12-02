@@ -3,12 +3,16 @@
    - Serve o painel estático (index.html) para tudo que não é /api/*
    - Expõe API REST simples sobre D1 para Planos de Ação e Análises
      de Falha, para que fiquem salvos online e compartilhados entre
-     todos os usuários autenticados pelo Cloudflare Access.
+     todos os usuários autenticados.
    - Expõe também /api/os (relação de Ordens de Serviço): guarda as
      colunas originais da planilha (sem nenhum campo calculado — o
      cálculo continua 100% no navegador, como sempre), para que o
      assistente possa atualizar a base direto por este Worker, sem
      passar por upload manual de Excel nem por novo deploy do painel.
+   - Login: autenticação própria contra o Microsoft Entra ID da
+     Âmbar (OAuth2 Authorization Code), sem depender do Cloudflare
+     Access — elimina o limite de "seats" do Access. Ver rotas
+     /auth/login, /auth/callback e /auth/logout mais abaixo.
    ============================================================ */
 
 const TABLES = { analyses: 'analyses', actions: 'actions' };
@@ -25,8 +29,291 @@ function json(data, status = 200) {
 }
 
 function userEmail(request) {
-  return request.headers.get('Cf-Access-Authenticated-User-Email') || 'desconhecido';
+  // Preenchido pelo próprio Worker depois de validar o login no Entra ID
+  // (ver requireSession, mais abaixo). O cabeçalho do Cloudflare Access
+  // fica como fallback só durante a transição, enquanto o Access ainda
+  // não tiver sido desativado na zona.
+  return (
+    request.headers.get('X-Verified-Email') ||
+    request.headers.get('Cf-Access-Authenticated-User-Email') ||
+    'desconhecido'
+  );
 }
+
+/* ------------------------------------------------------------
+   Login próprio via Microsoft Entra ID (OAuth2 Authorization Code)
+   ------------------------------------------------------------
+
+   Três rotas:
+     GET /auth/login     -> redireciona para a tela de login da Microsoft
+     GET /auth/callback   -> recebe o "code", troca por tokens, valida o
+                             id_token e cria a sessão (cookie assinado)
+     GET /auth/logout     -> apaga a sessão local
+
+   Antes de usar, é preciso configurar 4 secrets no Worker (Settings ->
+   Variables and Secrets, ou `wrangler secret put <nome>`):
+     ENTRA_TENANT_ID      - "Directory (tenant) ID" do App Registration
+     ENTRA_CLIENT_ID      - "Application (client) ID" do App Registration
+     ENTRA_CLIENT_SECRET  - o valor do Client secret gerado no Entra
+     SESSION_SECRET       - qualquer string longa e aleatória, só para
+                             assinar o cookie de sessão deste Worker
+                             (gere uma nova, não reaproveite o IMPORT_KEY)
+
+   E é preciso adicionar, no App Registration do Entra, em
+   "Autenticação" -> "URIs de redirecionamento" (plataforma Web):
+     https://<seu-domínio>/auth/callback
+   (o mesmo domínio onde o painel estiver publicado).
+   ------------------------------------------------------------ */
+
+const SESSION_COOKIE = 'ambar_session';
+const STATE_COOKIE = 'ambar_oauth_state';
+const SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 horas
+
+function b64urlEncode(bytes) {
+  let str = '';
+  for (const b of bytes) str += String.fromCharCode(b);
+  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecodeToBytes(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const str = atob(s);
+  const bytes = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i);
+  return bytes;
+}
+function textToBytes(s) {
+  return new TextEncoder().encode(s);
+}
+function bytesToText(b) {
+  return new TextDecoder().decode(b);
+}
+
+async function hmacKey(secret) {
+  return crypto.subtle.importKey(
+    'raw', textToBytes(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']
+  );
+}
+
+async function signSession(payloadObj, secret) {
+  const payload = b64urlEncode(textToBytes(JSON.stringify(payloadObj)));
+  const key = await hmacKey(secret);
+  const sig = await crypto.subtle.sign('HMAC', key, textToBytes(payload));
+  const sigB64 = b64urlEncode(new Uint8Array(sig));
+  return `${payload}.${sigB64}`;
+}
+
+async function verifySession(token, secret) {
+  if (!token || !token.includes('.')) return null;
+  const [payload, sigB64] = token.split('.');
+  const key = await hmacKey(secret);
+  const sig = b64urlDecodeToBytes(sigB64);
+  const ok = await crypto.subtle.verify('HMAC', key, sig, textToBytes(payload));
+  if (!ok) return null;
+  let obj;
+  try {
+    obj = JSON.parse(bytesToText(b64urlDecodeToBytes(payload)));
+  } catch (e) {
+    return null;
+  }
+  if (!obj || !obj.exp || obj.exp < Math.floor(Date.now() / 1000)) return null;
+  return obj;
+}
+
+function parseCookies(request) {
+  const header = request.headers.get('Cookie') || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i === -1) continue;
+    out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function setCookieHeader(name, value, { maxAge, path = '/' } = {}) {
+  let c = `${name}=${value}; Path=${path}; HttpOnly; Secure; SameSite=Lax`;
+  if (maxAge !== undefined) c += `; Max-Age=${maxAge}`;
+  return c;
+}
+
+function clearCookieHeader(name) {
+  return `${name}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+}
+
+// Cache do JWKS dentro do mesmo isolate (processo do Worker), para não
+// buscar a cada login - as chaves da Microsoft mudam raramente.
+let jwksCache = { keys: null, fetchedAt: 0 };
+
+async function getJwks(tenantId) {
+  const now = Date.now();
+  if (jwksCache.keys && now - jwksCache.fetchedAt < 60 * 60 * 1000) return jwksCache.keys;
+  const resp = await fetch(`https://login.microsoftonline.com/${tenantId}/discovery/v2.0/keys`);
+  if (!resp.ok) throw new Error('Não consegui buscar as chaves públicas do Entra ID.');
+  const data = await resp.json();
+  jwksCache = { keys: data.keys, fetchedAt: now };
+  return data.keys;
+}
+
+async function verifyIdToken(idToken, env) {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('id_token mal formado.');
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(bytesToText(b64urlDecodeToBytes(headerB64)));
+  const payload = JSON.parse(bytesToText(b64urlDecodeToBytes(payloadB64)));
+
+  if (header.alg !== 'RS256') throw new Error('Algoritmo de assinatura inesperado.');
+
+  const keys = await getJwks(env.ENTRA_TENANT_ID);
+  const jwk = keys.find(k => k.kid === header.kid);
+  if (!jwk) throw new Error('Chave de assinatura do token não encontrada (kid desconhecido).');
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  const signedData = textToBytes(`${headerB64}.${payloadB64}`);
+  const signature = b64urlDecodeToBytes(sigB64);
+  const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, signature, signedData);
+  if (!valid) throw new Error('Assinatura do token inválida.');
+
+  const now = Math.floor(Date.now() / 1000);
+  if (payload.exp && payload.exp < now) throw new Error('Token expirado.');
+  if (payload.aud !== env.ENTRA_CLIENT_ID) throw new Error('Token emitido para outro aplicativo (aud não confere).');
+  const expectedIssuer = `https://login.microsoftonline.com/${env.ENTRA_TENANT_ID}/v2.0`;
+  if (payload.iss !== expectedIssuer) throw new Error('Emissor do token inesperado (iss não confere).');
+
+  return payload;
+}
+
+function safeDest(dest) {
+  if (typeof dest !== 'string') return '/';
+  if (!dest.startsWith('/') || dest.startsWith('//')) return '/';
+  return dest;
+}
+
+async function handleAuthLogin(request, env, url) {
+  const dest = safeDest(url.searchParams.get('dest') || '/');
+  const nonce = crypto.randomUUID();
+  const statePayload = b64urlEncode(textToBytes(JSON.stringify({ nonce, dest })));
+
+  const redirectUri = `${url.origin}/auth/callback`;
+  const authorizeUrl = new URL(`https://login.microsoftonline.com/${env.ENTRA_TENANT_ID}/oauth2/v2.0/authorize`);
+  authorizeUrl.searchParams.set('client_id', env.ENTRA_CLIENT_ID);
+  authorizeUrl.searchParams.set('response_type', 'code');
+  authorizeUrl.searchParams.set('redirect_uri', redirectUri);
+  authorizeUrl.searchParams.set('response_mode', 'query');
+  authorizeUrl.searchParams.set('scope', 'openid profile email');
+  authorizeUrl.searchParams.set('state', statePayload);
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: authorizeUrl.toString(),
+      'Set-Cookie': setCookieHeader(STATE_COOKIE, nonce, { maxAge: 600 }),
+    },
+  });
+}
+
+async function handleAuthCallback(request, env, url) {
+  const code = url.searchParams.get('code');
+  const state = url.searchParams.get('state');
+  const error = url.searchParams.get('error');
+  if (error) {
+    return new Response('Login cancelado ou recusado pela Microsoft: ' + (url.searchParams.get('error_description') || error), { status: 400 });
+  }
+  if (!code || !state) {
+    return new Response('Requisição de callback inválida (faltou code ou state).', { status: 400 });
+  }
+
+  let statePayload;
+  try {
+    statePayload = JSON.parse(bytesToText(b64urlDecodeToBytes(state)));
+  } catch (e) {
+    return new Response('Parâmetro state inválido.', { status: 400 });
+  }
+
+  const cookies = parseCookies(request);
+  if (!cookies[STATE_COOKIE] || cookies[STATE_COOKIE] !== statePayload.nonce) {
+    return new Response('State não confere (possível uso indevido ou sessão de login expirada). Tente fazer login novamente.', { status: 400 });
+  }
+
+  const redirectUri = `${url.origin}/auth/callback`;
+  const tokenResp = await fetch(`https://login.microsoftonline.com/${env.ENTRA_TENANT_ID}/oauth2/v2.0/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: env.ENTRA_CLIENT_ID,
+      client_secret: env.ENTRA_CLIENT_SECRET,
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      scope: 'openid profile email',
+    }),
+  });
+  const tokenData = await tokenResp.json();
+  if (!tokenResp.ok || !tokenData.id_token) {
+    return new Response('Falha ao trocar o código por token: ' + JSON.stringify(tokenData), { status: 400 });
+  }
+
+  let claims;
+  try {
+    claims = await verifyIdToken(tokenData.id_token, env);
+  } catch (e) {
+    return new Response('Token de login inválido: ' + (e && e.message || e), { status: 401 });
+  }
+
+  const email = (claims.email || claims.preferred_username || '').toLowerCase();
+  if (!email) {
+    return new Response('O token do Entra ID não trouxe um e-mail utilizável.', { status: 400 });
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const session = await signSession({ email, name: claims.name || '', exp: now + SESSION_TTL_SECONDS }, env.SESSION_SECRET);
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: safeDest(statePayload.dest),
+      'Set-Cookie': setCookieHeader(SESSION_COOKIE, session, { maxAge: SESSION_TTL_SECONDS }),
+      // Some proxies/browsers precisam de headers separados para apagar o state;
+      // como só suportamos um Set-Cookie por resposta aqui, isso é aceitável:
+      // o cookie de state expira sozinho em 10 minutos.
+    },
+  });
+}
+
+async function handleAuthLogout(request, env, url) {
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: '/auth/login',
+      'Set-Cookie': clearCookieHeader(SESSION_COOKIE),
+    },
+  });
+}
+
+// Caminhos que não exigem sessão válida (o próprio fluxo de login).
+const PUBLIC_PATHS = new Set(['/auth/login', '/auth/callback', '/auth/logout']);
+
+async function requireSession(request, env, url) {
+  if (PUBLIC_PATHS.has(url.pathname)) return null; // sem checagem, segue
+  const cookies = parseCookies(request);
+  const token = cookies[SESSION_COOKIE];
+  const session = token ? await verifySession(token, env.SESSION_SECRET) : null;
+  if (!session) {
+    const dest = url.pathname + url.search;
+    const loginUrl = new URL('/auth/login', url.origin);
+    loginUrl.searchParams.set('dest', dest);
+    return new Response(null, { status: 302, headers: { Location: loginUrl.toString() } });
+  }
+  return session; // { email, name, exp }
+}
+
+/* ------------------------------------------------------------ */
 
 async function listRecords(env, table) {
   const { results } = await env.DB.prepare(
@@ -93,10 +380,9 @@ async function handleApi(request, env, url) {
 
    Protegido por uma chave de importação própria (cabeçalho
    X-Import-Key, comparado com o secret IMPORT_KEY do Worker),
-   independente do Cloudflare Access — para permitir que a
+   independente do login da aplicação — para permitir que a
    importação seja feita por automação (o assistente, por este
-   Worker) mesmo que a rota tenha bypass de login configurado no
-   Access.
+   Worker).
    ------------------------------------------------------------ */
 async function handleOsImport(request, env, url) {
   const key = request.headers.get('X-Import-Key');
@@ -116,17 +402,9 @@ async function handleOsImport(request, env, url) {
 
   const now = new Date().toISOString();
   try {
-    // Só apaga a base anterior quando for o primeiro lote de uma importação
-    // (?first=1). Isso permite enviar a relação completa em vários POSTs
-    // menores (o corpo de uma requisição tem limite de tamanho no Worker),
-    // sem que cada lote apague o que o lote anterior acabou de gravar.
     const isFirst = url.searchParams.get('first') === '1';
     if (isFirst) {
       await env.DB.prepare('DELETE FROM os_relacao').run();
-      // Limpa também o cache de páginas pré-renderizadas no R2: senão o
-      // painel continuaria servindo páginas antigas até alguém reconstruir
-      // todas de novo (e uma base menor deixaria sobrar páginas obsoletas
-      // no final, com dados de uma importação anterior).
       let cursor = undefined;
       do {
         const listed = await env.DOCS_BUCKET.list({ prefix: OS_CACHE_PREFIX, cursor });
@@ -137,8 +415,7 @@ async function handleOsImport(request, env, url) {
       } while (cursor);
     }
 
-    const CHUNK = 200; // conservador: fica bem abaixo do limite de variáveis por statement do D1,
-                        // já que cada INSERT aqui usa só 2 parâmetros e vai num batch() por fora.
+    const CHUNK = 200;
     let inserted = 0;
     for (let i = 0; i < rows.length; i += CHUNK) {
       const slice = rows.slice(i, i + CHUNK);
@@ -154,30 +431,11 @@ async function handleOsImport(request, env, url) {
   }
 }
 
-// Tamanho fixo de página usado na pré-renderização (handleOsBuildPage) e na
-// leitura rápida por página (handleOsList com ?page=). Precisa combinar com
-// o LIMIT usado pelo painel em buildPayloadFromApi (index.html).
-// Mantido em 1000 (não maior) porque esse é o tamanho que já se confirmou
-// caber dentro do limite de CPU do Worker também no momento de MONTAR a
-// página (handleOsBuildPage faz JSON.parse/stringify de verdade, ao
-// contrário da leitura, que não processa nada).
 const OS_PAGE_SIZE = 1000;
 const OS_CACHE_PREFIX = 'os-cache/';
 
 async function handleOsList(env, url) {
   try {
-    // No plano Free do Workers cada requisição tem um orçamento de CPU de
-    // ~10ms. Tanto fazer JSON.parse/stringify de milhares de linhas (o
-    // caminho antigo, abaixo) quanto só TRAZER centenas de KB/MB de volta
-    // pela binding do D1 já é o suficiente pra estourar esse limite e a
-    // requisição cair com 503/500 — mesmo que a consulta em si seja rápida
-    // (o gargalo é o volume de dados passando pela binding, não o SQL).
-    // Por isso, sempre que o painel pedir por número de página (?page=N), a
-    // resposta vem de um objeto já pronto no R2 (bucket DOCS_BUCKET, mesmo
-    // usado pelos documentos corporativos), montado uma única vez em
-    // handleOsBuildPage logo depois de cada importação. Ler do R2 e devolver
-    // os bytes direto (sem passar por JS) tem custo de CPU praticamente nulo,
-    // bem diferente de ler o mesmo volume pela binding do D1.
     const pageParam = url.searchParams.get('page');
     if (pageParam !== null) {
       const page = Math.max(parseInt(pageParam, 10) || 0, 0);
@@ -185,15 +443,9 @@ async function handleOsList(env, url) {
       if (obj) {
         return new Response(obj.body, { headers: { 'content-type': 'application/json; charset=utf-8' } });
       }
-      // Página inexistente (além do fim dos dados, ou cache ainda não
-      // construído para ela): devolve uma resposta vazia, mas no mesmo
-      // formato, pra o painel simplesmente parar de paginar em vez de dar erro.
       return json({ columns: [], rows: [], updated_at: null, total: null, offset: page * OS_PAGE_SIZE, limit: OS_PAGE_SIZE, returned: 0 });
     }
 
-    // Caminho antigo (?offset=&limit=), mantido como fallback/depuração manual
-    // para fatias pequenas — consultas grandes por aqui ainda podem exceder o
-    // limite de CPU do plano Free.
     const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '1000', 10) || 1000, 1), 4000);
     const offset = Math.max(parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
 
@@ -218,19 +470,6 @@ async function handleOsList(env, url) {
   }
 }
 
-/* ------------------------------------------------------------
-   Pré-renderização das páginas de /api/os (uma de cada vez, sob
-   demanda da automação de importação — nunca do navegador do
-   usuário). Protegida pela mesma chave X-Import-Key.
-
-   Cada chamada processa só OS_PAGE_SIZE linhas (bem abaixo do que
-   já se mostrou estourar o limite de CPU do plano Free), monta o
-   JSON final no mesmo formato colunar que o painel espera, e grava
-   esse texto pronto no R2 (bucket DOCS_BUCKET, prefixo "os-cache/").
-   Depois disso, ler essa página via GET /api/os?page=N não passa
-   pelo D1 nem faz parse/stringify nenhum — é um GET de objeto no R2
-   e devolve os bytes direto.
-   ------------------------------------------------------------ */
 async function handleOsBuildPage(request, env, url) {
   const key = request.headers.get('X-Import-Key');
   if (!env.IMPORT_KEY || !key || key !== env.IMPORT_KEY) {
@@ -249,12 +488,6 @@ async function handleOsBuildPage(request, env, url) {
     const rows = parsed.map(obj => columns.map(c => (c in obj ? obj[c] : null)));
     const updatedAt = results.length ? results[results.length - 1].updated_at : new Date().toISOString();
 
-    // O total só é consultado se vier por parâmetro (?total=, calculado uma
-    // única vez por quem está chamando essa rota em lote) ou, na ausência
-    // dele, só na página 0. Um COUNT(*) por página, repetido para todas as
-    // páginas, lê a tabela inteira de novo a cada chamada — é isso que
-    // esgotou a cota diária de LEITURA do D1 (bem mais generosa que a de
-    // escrita, mas ainda finita) numa pré-renderização só.
     const totalParam = url.searchParams.get('total');
     let total = totalParam !== null ? (parseInt(totalParam, 10) || null) : null;
     if (total === null && page === 0) {
@@ -350,6 +583,27 @@ async function handleDocsApi(request, env, url, id, sub) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (url.pathname === '/auth/login') return handleAuthLogin(request, env, url);
+    if (url.pathname === '/auth/callback') return handleAuthCallback(request, env, url);
+    if (url.pathname === '/auth/logout') return handleAuthLogout(request, env, url);
+
+    // As rotas de importação/pré-renderização de OS usam sua própria
+    // chave (X-Import-Key) e continuam acessíveis por automação, sem
+    // exigir sessão de login de usuário.
+    const bypassSession = url.pathname === '/api/os/import' || url.pathname === '/api/os/build-page';
+
+    if (!bypassSession) {
+      const sessionOrRedirect = await requireSession(request, env, url);
+      if (sessionOrRedirect instanceof Response) return sessionOrRedirect;
+      if (sessionOrRedirect) {
+        // Repassa o e-mail validado para os handlers via cabeçalho interno.
+        const headers = new Headers(request.headers);
+        headers.set('X-Verified-Email', sessionOrRedirect.email);
+        request = new Request(request, { headers });
+      }
+    }
+
     if (url.pathname === '/api/me') {
       const email = userEmail(request);
       return json({ email, isDocsAdmin: email.toLowerCase() === DOCS_ADMIN_EMAIL.toLowerCase() });
@@ -364,7 +618,7 @@ export default {
       return handleOsBuildPage(request, env, url);
     }
     if (url.pathname.startsWith('/api/docs')) {
-      const parts = url.pathname.split('/').filter(Boolean); // ['api','docs', maybe id, maybe 'download']
+      const parts = url.pathname.split('/').filter(Boolean);
       return handleDocsApi(request, env, url, parts[2], parts[3]);
     }
     if (url.pathname.startsWith('/api/')) {
