@@ -17,6 +17,15 @@
 
 const TABLES = { analyses: 'analyses', actions: 'actions' };
 
+/* Liga/desliga a exigência de sessão própria via Entra ID. Enquanto estiver
+   false, o login próprio (rotas /auth/login, /auth/callback, /auth/logout e
+   o cookie de sessão) continua existindo no código, mas NENHUMA rota passa
+   a exigi-lo — volta a valer só o Cloudflare Access na frente da zona, como
+   antes de 02/12/2026. Ligar de novo (true) só depois de desativar o
+   Cloudflare Access de vez, para não empilhar os dois logins (pedido do
+   usuário em 03/12/2026, no dia seguinte à primeira publicação). */
+const ENTRA_LOGIN_ATIVO = false;
+
 /* Único e-mail autorizado a enviar/excluir Documentos Corporativos.
    Qualquer outro usuário autenticado só pode listar/baixar. */
 const DOCS_ADMIN_EMAIL = 'cesar.silva@ambarenergia.com.br';
@@ -590,8 +599,9 @@ export default {
 
     // As rotas de importação/pré-renderização de OS usam sua própria
     // chave (X-Import-Key) e continuam acessíveis por automação, sem
-    // exigir sessão de login de usuário.
-    const bypassSession = url.pathname === '/api/os/import' || url.pathname === '/api/os/build-page';
+    // exigir sessão de login de usuário. Com ENTRA_LOGIN_ATIVO=false, nenhuma
+    // rota exige sessão própria: só o Cloudflare Access na frente da zona.
+    const bypassSession = !ENTRA_LOGIN_ATIVO || url.pathname === '/api/os/import' || url.pathname === '/api/os/build-page';
 
     if (!bypassSession) {
       const sessionOrRedirect = await requireSession(request, env, url);
