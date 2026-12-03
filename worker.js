@@ -517,6 +517,101 @@ async function handleOsBuildPage(request, env, url) {
 }
 
 /* ------------------------------------------------------------
+   Controle de Apropriação de Horas: cada apontamento (colaborador x OS x
+   dia) fica guardado como uma linha em `horas_apontamento`, com os nomes
+   já resolvidos (usina, colaborador, equipamento, serviço etc.), em vez
+   de embutido como JSON comprimido dentro do index.html — o arquivo
+   estático já bateu no limite de 25 MiB da Cloudflare uma vez (03/12/2026)
+   e só tende a crescer conforme mais usinas forem enviadas. A tela
+   "Controle de Apropriação de Horas" busca os dados daqui pela mesma
+   lógica de paginação usada para a relação de OS (buildPayloadFromApi).
+
+   Protegido pela mesma chave de importação do /api/os/import (cabeçalho
+   X-Import-Key, secret IMPORT_KEY do Worker).
+
+   POST /api/horas/import?usina=<nome>   -> apaga e reimporta só essa usina
+   POST /api/horas/import?first=1        -> apaga tudo e reimporta do zero
+   GET  /api/horas?offset=&limit=        -> página de linhas (formato colunar)
+   ------------------------------------------------------------ */
+const HORAS_COLUMNS = [
+  'usina', 'colaborador', 'os_codigo', 'dia_abs', 'classe', 'especialidade',
+  'grupo_equipamento', 'equipamento', 'servico', 'min_apontado', 'min_programado',
+  'situacao', 'arquivo',
+];
+
+async function handleHorasImport(request, env, url) {
+  const key = request.headers.get('X-Import-Key');
+  if (!env.IMPORT_KEY || !key || key !== env.IMPORT_KEY) {
+    return json({ error: 'Não autorizado.' }, 401);
+  }
+
+  let rows;
+  try {
+    rows = await request.json();
+  } catch (e) {
+    return json({ error: 'JSON inválido no corpo da requisição.' }, 400);
+  }
+  if (!Array.isArray(rows)) {
+    return json({ error: 'Esperado um array de registros (um objeto por apontamento, com as colunas de HORAS_COLUMNS).' }, 400);
+  }
+
+  const now = new Date().toISOString();
+  try {
+    const isFirst = url.searchParams.get('first') === '1';
+    const usina = url.searchParams.get('usina');
+    if (isFirst) {
+      await env.DB.prepare('DELETE FROM horas_apontamento').run();
+    } else if (usina) {
+      await env.DB.prepare('DELETE FROM horas_apontamento WHERE usina = ?').bind(usina).run();
+    }
+
+    const CHUNK = 200;
+    let inserted = 0;
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const slice = rows.slice(i, i + CHUNK);
+      const stmts = slice.map(r => {
+        const vals = HORAS_COLUMNS.map(c => (r[c] === undefined ? null : r[c]));
+        vals.push(now);
+        return env.DB.prepare(
+          `INSERT INTO horas_apontamento (${HORAS_COLUMNS.join(',')}, updated_at) VALUES (${HORAS_COLUMNS.map(() => '?').join(',')}, ?)`
+        ).bind(...vals);
+      });
+      await env.DB.batch(stmts);
+      inserted += slice.length;
+    }
+    return json({ ok: true, inserted, updated_at: now });
+  } catch (err) {
+    return json({ error: String(err && err.message || err) }, 500);
+  }
+}
+
+const HORAS_PAGE_SIZE = 5000;
+
+async function handleHorasList(env, url) {
+  try {
+    const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || String(HORAS_PAGE_SIZE), 10) || HORAS_PAGE_SIZE, 1), 20000);
+    const offset = Math.max(parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
+
+    const { results } = await env.DB.prepare(
+      `SELECT ${HORAS_COLUMNS.join(',')}, updated_at FROM horas_apontamento ORDER BY id LIMIT ? OFFSET ?`
+    ).bind(limit, offset).all();
+
+    const rows = results.map(r => HORAS_COLUMNS.map(c => (r[c] === undefined ? null : r[c])));
+    const updatedAt = results.length ? results[results.length - 1].updated_at : null;
+
+    let total = null;
+    if (offset === 0) {
+      const countRow = await env.DB.prepare('SELECT COUNT(*) as n FROM horas_apontamento').first();
+      total = countRow ? countRow.n : rows.length;
+    }
+
+    return json({ columns: HORAS_COLUMNS, rows, updated_at: updatedAt, total, offset, limit, returned: rows.length });
+  } catch (err) {
+    return json({ error: String(err && err.message || err) }, 500);
+  }
+}
+
+/* ------------------------------------------------------------
    Documentos Corporativos: metadados no D1 (tabela "docs"),
    conteúdo binário no R2 (bucket DOCS_BUCKET). Evita embutir
    arquivos em base64 dentro do HTML estático do painel.
@@ -601,7 +696,7 @@ export default {
     // chave (X-Import-Key) e continuam acessíveis por automação, sem
     // exigir sessão de login de usuário. Com ENTRA_LOGIN_ATIVO=false, nenhuma
     // rota exige sessão própria: só o Cloudflare Access na frente da zona.
-    const bypassSession = !ENTRA_LOGIN_ATIVO || url.pathname === '/api/os/import' || url.pathname === '/api/os/build-page';
+    const bypassSession = !ENTRA_LOGIN_ATIVO || url.pathname === '/api/os/import' || url.pathname === '/api/os/build-page' || url.pathname === '/api/horas/import';
 
     if (!bypassSession) {
       const sessionOrRedirect = await requireSession(request, env, url);
@@ -626,6 +721,12 @@ export default {
     }
     if (url.pathname === '/api/os/build-page' && request.method === 'POST') {
       return handleOsBuildPage(request, env, url);
+    }
+    if (url.pathname === '/api/horas/import' && request.method === 'POST') {
+      return handleHorasImport(request, env, url);
+    }
+    if (url.pathname === '/api/horas' && request.method === 'GET') {
+      return handleHorasList(env, url);
     }
     if (url.pathname.startsWith('/api/docs')) {
       const parts = url.pathname.split('/').filter(Boolean);
