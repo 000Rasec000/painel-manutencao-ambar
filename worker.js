@@ -536,7 +536,7 @@ async function handleOsBuildPage(request, env, url) {
 const HORAS_COLUMNS = [
   'usina', 'colaborador', 'os_codigo', 'dia_abs', 'classe', 'especialidade',
   'grupo_equipamento', 'equipamento', 'servico', 'min_apontado', 'min_programado',
-  'situacao', 'arquivo',
+  'situacao', 'arquivo', 'hora_ini_min', 'hora_fim_min',
 ];
 
 async function handleHorasImport(request, env, url) {
