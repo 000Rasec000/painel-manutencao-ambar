@@ -9477,6 +9477,16 @@ async function buildHorasPayloadFromApi(){
   const arquivos = {};
   const linhas = [];
 
+  // /api/horas devolve 'classe' e 'situacao' já como os rótulos de texto
+  // resolvidos (ver HORAS_COLUMNS/handleHorasImport no worker), mas o
+  // formato de 'linha' consumido pelo resto da tela (e pelo sub-app do
+  // iframe, que indexa com L.CLS/L.SIT em SIT_LBL) espera o ÍNDICE desses
+  // rótulos nas listas HORAS_CLASSES/HORAS_SIT_LBL, não o texto — por isso
+  // precisa converter aqui (sem isso a coluna Situação aparece 'undefined').
+  const HORAS_SIT_LBL = ['Finalizada', 'Pendente', 'Cancelada'];
+  const clsIdxOf = (s) => { const i = HORAS_CLASSES.indexOf(s); return i >= 0 ? i : 4; };
+  const sitIdxOf = (s) => { const i = HORAS_SIT_LBL.indexOf(s); return i >= 0 ? i : 1; };
+
   for(const data of paginas){
     if(!data) continue;
     if(data.updated_at) updatedAt = data.updated_at;
@@ -9491,14 +9501,14 @@ async function buildHorasPayloadFromApi(){
         horasDim(colabDict, colabOrdem, r[ci.colaborador]),
         r[ci.os_codigo],
         r[ci.dia_abs],
-        r[ci.classe],
+        clsIdxOf(r[ci.classe]),
         horasDim(espDict, espOrdem, r[ci.especialidade] || 'Não informada'),
         horasDim(grpDict, grpOrdem, r[ci.grupo_equipamento] || 'Não informado'),
         horasDim(equipDict, equipOrdem, r[ci.equipamento] || ''),
         horasDim(servDict, servOrdem, r[ci.servico] || ''),
         r[ci.min_apontado],
         r[ci.min_programado],
-        r[ci.situacao],
+        sitIdxOf(r[ci.situacao]),
         (ci.hora_ini_min!=null ? r[ci.hora_ini_min] : null),
         (ci.hora_fim_min!=null ? r[ci.hora_fim_min] : null),
       ]);
