@@ -6354,7 +6354,7 @@ def main():
             sysn
         ])
 
-        if sit == 1:
+        if sit == 1 and ds.date() <= hoje:
             idade = (hoje - ds.date()).days
             pend.append([u, cls, crit, dim(dimPS, ps_raw), idade, round(hP or 0, 2), mi, prio, det_idx])
 
@@ -9110,7 +9110,7 @@ function buildPayloadFromWorkbook(wb,arquivo,atualizadoEmReal){
     if([0,6].includes(cls)){if(!eqCorr.has(eqk))eqCorr.set(eqk,[]);eqCorr.get(eqk).push(ddAb);}
     let ps=texto(V(r,'Ordem de Serviço | Situação Planejamento')||'Não informada').replace(/^\d-/,'').trim()||'Não informada';
     const det=osd.length;osd.push([cod,u,mi,cls,crit,sit,tag,texto(V(r,'Equipamento | Nome'),100),texto(nomeServ,140),texto(V(r,'Ordem de Serviço | Descrição da Atividade'),500),dd,ps,prio,hR==null?null:+hR.toFixed(2),hP==null?null:+hP.toFixed(2),sysn,reativa,org,vr,disc,hasPlano?1:0,miAb,ddAb]);
-    if(sit===1)pend.push([u,cls,crit,dim(dimPS,ps),hojeDia-(ddBase??dd),+((hP||0).toFixed(2)),mi,prio,det,disc]);
+    if(sit===1&&(ddBase??dd)<=hojeDia)pend.push([u,cls,crit,dim(dimPS,ps),hojeDia-(ddBase??dd),+((hP||0).toFixed(2)),mi,prio,det,disc]);
     osPorCod.set(cod,[mi,u,cls,sit]);
   }
   for(const [cod,mot] of replEventos){const o=osPorCod.get(cod);if(!o)continue;const k=JSON.stringify([o[0],o[1],dim(dimR,mot),o[3]]);crepl.set(k,(crepl.get(k)||0)+1);}
