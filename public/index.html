@@ -6860,16 +6860,13 @@ const rotuloMes = mi => lblF(mi) + (mi===MI_PARCIAL?' (parcial)':RAMPA.has(mi)?'
 // Usada tanto no carregamento inicial (abaixo) quanto sempre que a base é recalculada/recarregada
 // (applyPayload), para que o período volte a esse padrão em vez de ficar preso ao mês mais antigo.
 function defaultPeriodo(){
-  // Fim do período padrão = mês da última atualização da base (DATA.extracao, proxy pela
-  // maior "Data do Serviço" da carga mais recente), não o mês anterior ao relógio de quem
-  // abre o painel — assim o período demarcado sempre termina no mês em que os dados foram
-  // atualizados, não importa quando/quem abre a tela (pedido do usuário em 28/12/2026).
-  const extr = (DATA && DATA.extracao) ? String(DATA.extracao).split('-') : null;
+  // Período padrão = Janeiro do ano atual até o mês atual, sempre com base no ano/mês reais de
+  // quem abre o painel (não no ano de extração dos dados, nem num ano fixo) — pedido do
+  // usuário em 28/12/2026: "deve abrir com Janeiro/(ano atual) e mês que estamos/(ano atual)".
   const hojeReal = new Date();
-  const extrY = extr ? +extr[0] : hojeReal.getFullYear();
-  const extrM = extr ? +extr[1] : (hojeReal.getMonth()+1);
-  const miJan2026=2026*12+1-1-DATA.base, miUltimo=extrY*12+extrM-1-DATA.base;
-  const from=Math.max(0,Math.min(NMI,miJan2026)), to=Math.max(from,Math.min(NMI,miUltimo));
+  const anoAtual = hojeReal.getFullYear(), mesAtual = hojeReal.getMonth()+1;
+  const miJan=anoAtual*12+1-1-DATA.base, miAtual=anoAtual*12+mesAtual-1-DATA.base;
+  const from=Math.max(0,Math.min(NMI,miJan)), to=Math.max(from,Math.min(NMI,miAtual));
   return {from,to};
 }
 const DEF_PERIODO = defaultPeriodo();
@@ -9126,7 +9123,7 @@ function buildPayloadFromWorkbook(wb,arquivo,atualizadoEmReal){
     if([0,6].includes(cls)){if(!eqCorr.has(eqk))eqCorr.set(eqk,[]);eqCorr.get(eqk).push(ddAb);}
     let ps=texto(V(r,'Ordem de Serviço | Situação Planejamento')||'Não informada').replace(/^\d-/,'').trim()||'Não informada';
     const det=osd.length;osd.push([cod,u,mi,cls,crit,sit,tag,texto(V(r,'Equipamento | Nome'),100),texto(nomeServ,140),texto(V(r,'Ordem de Serviço | Descrição da Atividade'),500),dd,ps,prio,hR==null?null:+hR.toFixed(2),hP==null?null:+hP.toFixed(2),sysn,reativa,org,vr,disc,hasPlano?1:0,miAb,ddAb]);
-    if(sit===1&&(ddBase??dd)<=hojeDia)pend.push([u,cls,crit,dim(dimPS,ps),hojeDia-(ddBase??dd),+((hP||0).toFixed(2)),mi,prio,det,disc]);
+    if(sit===1&&dd<=hojeDia)pend.push([u,cls,crit,dim(dimPS,ps),hojeDia-(ddBase??dd),+((hP||0).toFixed(2)),mi,prio,det,disc]);
     osPorCod.set(cod,[mi,u,cls,sit]);
   }
   for(const [cod,mot] of replEventos){const o=osPorCod.get(cod);if(!o)continue;const k=JSON.stringify([o[0],o[1],dim(dimR,mot),o[3]]);crepl.set(k,(crepl.get(k)||0)+1);}
