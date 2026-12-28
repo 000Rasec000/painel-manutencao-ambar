@@ -6228,9 +6228,15 @@ def main():
             dq['sem_data_servico'] += 1; continue
         if not (LIM_INI <= ds.date() <= hoje + datetime.timedelta(days=730)):
             dq['data_servico_fora_da_faixa'] += 1; continue
+        st_rapido = str(G(r, 'Ordem de Serviço | Situação') or '')
+        sit_rapido = 0 if 'Finaliz' in st_rapido else (1 if 'Pendente' in st_rapido else (2 if 'Cancel' in st_rapido else 1))
         mi = ds.year*12 + ds.month - 1
         mi_min, mi_max = min(mi_min, mi), max(mi_max, mi)
-        if dia_max[0] is None or ds.date() > dia_max[0]: dia_max[0] = ds.date()
+        # dia_max/"extracao" só considera OS FINALIZADAS: "Data do Serviço" de OS pendentes pode
+        # estar programada até 2 anos no futuro (preventivas já agendadas), o que fazia o período
+        # padrão do painel pular para o ano da preventiva mais distante agendada, em vez do mês em
+        # que os dados foram de fato importados (pedido do usuário em 28/12/2026).
+        if sit_rapido == 0 and (dia_max[0] is None or ds.date() > dia_max[0]): dia_max[0] = ds.date()
 
         u = dim(dimU, nome_usina(G(r, 'Empresa | Nome')))
 
@@ -6256,8 +6262,7 @@ def main():
         crit = CRITS.index(cr) if cr in ('A', 'B', 'C') else 3
         if crit == 3: dq['criticidade_ausente'] += 1
 
-        st = str(G(r, 'Ordem de Serviço | Situação') or '')
-        sit = 0 if 'Finaliz' in st else (1 if 'Pendente' in st else (2 if 'Cancel' in st else 1))
+        sit = sit_rapido
 
         pr = str(G(r, 'Ordem de Serviço | Prioridade') or '').strip()
         if re.match(r'^[1-4]-', pr): prio = int(pr[0]) - 1
@@ -9048,7 +9053,14 @@ function buildPayloadFromWorkbook(wb,arquivo,atualizadoEmReal){
   for(const [cod,r] of vistas){
     const ds=ymd(C(r,'Ordem de Serviço | Data do Serviço')),dd=diaYmd(ds);
     if(!ds){inc('sem_data_servico');continue;}if(dd<limIni||dd>hojeDia+730){inc('data_servico_fora_da_faixa');continue;}
-    const mi=ds.y*12+ds.m-1;miMin=Math.min(miMin,mi);miMax=Math.max(miMax,mi);if(diaMax==null||dd>diaMax){diaMax=dd;diaMaxQ=ds;}
+    const st=texto(V(r,'Ordem de Serviço | Situação'));const sit=/Finaliz/i.test(st)?0:(/Cancel/i.test(st)?2:1);
+    const mi=ds.y*12+ds.m-1;miMin=Math.min(miMin,mi);miMax=Math.max(miMax,mi);
+    // "extracao"/diaMax = proxy de quando a base foi atualizada: só considera OS FINALIZADAS
+    // (sit===0). "Data do Serviço" de OS pendentes pode estar programada até 2 anos no futuro
+    // (preventivas já agendadas), o que fazia o período padrão do painel pular para o ano da
+    // preventiva mais distante agendada, em vez do mês em que os dados foram de fato importados
+    // (pedido do usuário em 28/12/2026).
+    if(sit===0&&(diaMax==null||dd>diaMax)){diaMax=dd;diaMaxQ=ds;}
     // Data base (planejada) da OS — usada na idade do Backlog pendente e na nova fórmula de
     // Aderência à Programação (pedido do usuário em 26/10/2026), em vez da "Data do Serviço"
     // (que pode já refletir uma reprogramação) e da coluna "Variação Prazo" do sistema de origem.
@@ -9067,7 +9079,6 @@ function buildPayloadFromWorkbook(wb,arquivo,atualizadoEmReal){
     const preench=v=>v!=null&&v!=='';
     const hasPlano=preench(V(r,'Plano de Manutenção | Código'))&&preench(V(r,'Plano de Manutenção | Priorização do Plano'))&&preench(V(r,'Plano de Manutenção | Frequencia'));
     const cr=texto(V(r,'Equipamento | Criticidade')).toUpperCase();const crit=['A','B','C'].includes(cr)?['A','B','C'].indexOf(cr):3;if(crit===3)inc('criticidade_ausente');
-    const st=texto(V(r,'Ordem de Serviço | Situação'));const sit=/Finaliz/i.test(st)?0:(/Cancel/i.test(st)?2:1);
     const pr=texto(V(r,'Ordem de Serviço | Prioridade'));let prio=4;if(/^[1-4]-/.test(pr))prio=+pr[0]-1;else if(pr){inc('prioridade_invalida');if(pareceNomePessoa(pr))inc('prioridade_com_nome_de_pessoa');}
     const motss=semAcento(V(r,'Solicitação de Serviço | Motivo'));const marca=prio===0||motss.includes('EMERGENCIAL');
     const lanc=ymd(C(r,'Ordem de Serviço | Lancamento')),inia=ymd(C(r,'Ordem de Serviço | Inicio Atividade'));
