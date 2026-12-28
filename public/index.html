@@ -6855,11 +6855,16 @@ const rotuloMes = mi => lblF(mi) + (mi===MI_PARCIAL?' (parcial)':RAMPA.has(mi)?'
 // Usada tanto no carregamento inicial (abaixo) quanto sempre que a base é recalculada/recarregada
 // (applyPayload), para que o período volte a esse padrão em vez de ficar preso ao mês mais antigo.
 function defaultPeriodo(){
-  const hojeReal=new Date();
-  let mAntY=hojeReal.getFullYear(), mAntM=hojeReal.getMonth(); // getMonth() já é 0-based = mês anterior em base 1
-  if(mAntM===0){ mAntM=12; mAntY-=1; }
-  const miJan2026=2026*12+1-1-DATA.base, miMesAnterior=mAntY*12+mAntM-1-DATA.base;
-  const from=Math.max(0,Math.min(NMI,miJan2026)), to=Math.max(from,Math.min(NMI,miMesAnterior));
+  // Fim do período padrão = mês da última atualização da base (DATA.extracao, proxy pela
+  // maior "Data do Serviço" da carga mais recente), não o mês anterior ao relógio de quem
+  // abre o painel — assim o período demarcado sempre termina no mês em que os dados foram
+  // atualizados, não importa quando/quem abre a tela (pedido do usuário em 28/12/2026).
+  const extr = (DATA && DATA.extracao) ? String(DATA.extracao).split('-') : null;
+  const hojeReal = new Date();
+  const extrY = extr ? +extr[0] : hojeReal.getFullYear();
+  const extrM = extr ? +extr[1] : (hojeReal.getMonth()+1);
+  const miJan2026=2026*12+1-1-DATA.base, miUltimo=extrY*12+extrM-1-DATA.base;
+  const from=Math.max(0,Math.min(NMI,miJan2026)), to=Math.max(from,Math.min(NMI,miUltimo));
   return {from,to};
 }
 const DEF_PERIODO = defaultPeriodo();
@@ -9667,9 +9672,14 @@ async function buildHorasPayloadFromApi(){
       var carga = usinasList.map(function(){ return new Array(nM).fill(0); });
       var concl = usinasList.map(function(){ return new Array(nM).fill(0); });
       var pendH = usinasList.map(function(){ return new Array(nM).fill(0); });
+      // "Hoje", no mesmo formato de dia absoluto usado em osd[.][10] (dd = diaYmd da Data do
+      // Serviço), para excluir do Backlog OS pendentes cuja data ainda está no futuro (pedido
+      // do usuário em 28/12/2026 — mesmo critério já aplicado em pend/buildPayloadFromWorkbook).
+      var hojeReal2 = new Date();
+      var hojeDiaAbs = diaYmd({y:hojeReal2.getFullYear(), m:hojeReal2.getMonth()+1, d:hojeReal2.getDate()});
       for(var i2=0;i2<osd.length;i2++){
         var r = osd[i2];
-        var u = r[1], mrel2 = rels[i2], sit = r[5], hP = r[14], hR = r[13];
+        var u = r[1], mrel2 = rels[i2], sit = r[5], hP = r[14], hR = r[13], dd2 = r[10];
         if(u==null || mrel2==null || mrel2<0 || mrel2>=nM) continue;
         if(sit===2) continue; // cancelada: fora do Backlog
         var h = (hP==null) ? 0 : hP;
@@ -9677,7 +9687,7 @@ async function buildHorasPayloadFromApi(){
         // Capacidade de referência usa horas REALIZADAS (apontadas) das OS finalizadas,
         // não as previstas — reflete o que a equipe de fato entregou (pedido do usuário em 03/12/2026).
         if(sit===0) concl[u][mrel2]+= (hR==null ? 0 : hR);
-        else if(sit===1) pendH[u][mrel2]+=h;
+        else if(sit===1 && dd2!=null && dd2<=hojeDiaAbs) pendH[u][mrel2]+=h;
       }
       var parcialAbs = (DATA.parcial!=null && DATA.parcial>=0) ? (baseAbs+DATA.parcial) : null;
       var parcial = (parcialAbs!=null) ? (parcialAbs-EPOCH_MI) : -1;
